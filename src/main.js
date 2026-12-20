@@ -208,7 +208,8 @@ function isAgyMode() {
 function renderModelBadges(targetGroup, activeGroups) {
   if (!modelBadges || !modelCount) return;
 
-  if (isAgyMode()) {
+  const allModels = demoMode ? DEMO_MODELS : (cachedData?.models || []);
+  if (isAgyMode() && allModels.length === 0) {
     modelCount.textContent = "―";
     modelBadges.innerHTML = "";
     const span = document.createElement("span");
@@ -235,7 +236,7 @@ function renderModelBadges(targetGroup, activeGroups) {
     const badge = document.createElement("span");
     badge.className = `model-badge ${m.is_recommended ? "recommended" : ""}`;
     badge.textContent = m.label;
-    const pct = typeof m.percentage === "number" ? `${m.percentage.toFixed(0)}%` : "--%";
+    const pct = typeof m.percentage === "number" ? `${m.percentage.toFixed(0)}%` : "―";
     badge.title = `${m.model_id}\nクォータ残量: ${pct}`;
     modelBadges.appendChild(badge);
   });
@@ -321,6 +322,10 @@ function renderCurrentGroup() {
 async function fetchStatus() {
   if (demoMode) return;
   btnRefresh.classList.add("spinning");
+  btnRefresh.title = "取得中...";
+  if (!cachedData?.connected) {
+    statusDot.title = "取得中...";
+  }
 
   try {
     const invoke = window.__TAURI__?.core?.invoke;
@@ -385,6 +390,7 @@ async function fetchStatus() {
     console.error("fetchStatus failed:", err);
     statusDot.className = "status-dot disconnected";
   } finally {
+    btnRefresh.title = "今すぐ更新";
     setTimeout(() => {
       btnRefresh.classList.remove("spinning");
     }, 400);

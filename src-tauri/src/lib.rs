@@ -15,6 +15,7 @@ use tauri_plugin_autostart::ManagerExt;
 use std::os::windows::process::CommandExt;
 
 const AGY_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const AGY_MODELS_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(target_os = "windows")]
 const AGY_BINARY_NAME: &str = "agy.exe";
@@ -121,8 +122,8 @@ pub struct BucketInfo {
 pub struct ModelInfo {
     pub model_id: String,
     pub label: String,
-    pub remaining_fraction: f64,
-    pub percentage: f64,
+    pub remaining_fraction: Option<f64>,
+    pub percentage: Option<f64>,
     pub reset_time: String,
     pub is_recommended: bool,
 }
@@ -163,12 +164,123 @@ struct ProcessDiscoveryList {
     items: Vec<ProcessDiscovery>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RpcScheme {
+    Https,
+    Http,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RpcEndpoint {
+    scheme: RpcScheme,
+    port: u16,
+}
+
+impl RpcEndpoint {
+    fn https(port: u16) -> Self {
+        Self {
+            scheme: RpcScheme::Https,
+            port,
+        }
+    }
+
+    fn http(port: u16) -> Self {
+        Self {
+            scheme: RpcScheme::Http,
+            port,
+        }
+    }
+
+    fn scheme_str(&self) -> &'static str {
+        match self.scheme {
+            RpcScheme::Https => "https",
+            RpcScheme::Http => "http",
+        }
+    }
+
+    /// 接続先は常にローカルループバック (127.0.0.1) 固定
+    fn url(&self, method: &str) -> String {
+        format!(
+            "{}://127.0.0.1:{}/exa.language_server_pb.LanguageServerService/{}",
+            self.scheme_str(),
+            self.port,
+            method
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RpcAttemptError {
+    /// 接続失敗・タイムアウト・TLS エラー等（次候補へフォールバック可能）
+    Transport(String),
+    /// 401/403 や CSRF エラー等の認証エラー（平文 http へフォールバック禁止）
+    Auth(String),
+    /// その他の HTTP / パースエラー（フォールバックしない）
+    Other(String),
+}
+
+impl RpcAttemptError {
+    fn message(&self) -> &str {
+        match self {
+            RpcAttemptError::Transport(m)
+            | RpcAttemptError::Auth(m)
+            | RpcAttemptError::Other(m) => m,
+        }
+    }
+
+    fn should_fallback(&self) -> bool {
+        matches!(self, RpcAttemptError::Transport(_))
+    }
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct HubDiscoveryFile {
     pid: u32,
+    #[serde(default)]
     https_port: u16,
+    #[serde(default)]
+    http_port: u16,
     csrf_token: String,
+    #[serde(default)]
+    subclient_type: Option<String>,
+}
+
+fn is_supported_subclient_type(subclient_type: Option<&str>) -> bool {
+    match subclient_type {
+        None | Some("hub") => true,
+        Some(other) => {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[galm] Ignoring hub discovery file with unknown subclientType: {}",
+                other
+            );
+            let _ = other;
+            false
+        }
+    }
+}
+
+fn build_hub_endpoints(https_port: u16, http_port: u16) -> Vec<RpcEndpoint> {
+    let mut endpoints = Vec::new();
+    let mut seen = HashSet::new();
+
+    if https_port > 0 {
+        let ep = RpcEndpoint::https(https_port);
+        if seen.insert(ep) {
+            endpoints.push(ep);
+        }
+    }
+
+    // httpsPort と httpPort が同じ値の場合は https のみ採用し、同一ポートへの平文再試行を避ける
+    if http_port > 0 && http_port != https_port {
+        let ep = RpcEndpoint::http(http_port);
+        if seen.insert(ep) {
+            endpoints.push(ep);
+        }
+    }
+
+    endpoints
 }
 
 fn format_duration(seconds: i64) -> String {
@@ -198,13 +310,13 @@ fn get_antigravity_daemon_dir() -> Option<PathBuf> {
 fn find_hub_discovery_match(
     running_pids: &HashSet<u32>,
     daemon_dir: &Path,
-) -> Option<(String, Vec<u16>)> {
+) -> Option<(String, Vec<RpcEndpoint>)> {
     if running_pids.is_empty() || !daemon_dir.is_dir() {
         return None;
     }
 
     let entries = fs::read_dir(daemon_dir).ok()?;
-    let mut candidates: Vec<(SystemTime, String, u16)> = Vec::new();
+    let mut candidates: Vec<(SystemTime, String, Vec<RpcEndpoint>)> = Vec::new();
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -225,13 +337,23 @@ fn find_hub_discovery_match(
             Err(_) => continue,
         };
 
-        if running_pids.contains(&hub.pid) && hub.https_port > 0 && !hub.csrf_token.is_empty() {
-            let modified = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            candidates.push((modified, hub.csrf_token, hub.https_port));
+        if !running_pids.contains(&hub.pid) || hub.csrf_token.is_empty() {
+            continue;
         }
+        if !is_supported_subclient_type(hub.subclient_type.as_deref()) {
+            continue;
+        }
+
+        let endpoints = build_hub_endpoints(hub.https_port, hub.http_port);
+        if endpoints.is_empty() {
+            continue;
+        }
+
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        candidates.push((modified, hub.csrf_token, endpoints));
     }
 
     // 複数一致した場合は更新日時が最新のものを優先する
@@ -239,7 +361,7 @@ fn find_hub_discovery_match(
     candidates
         .into_iter()
         .next()
-        .map(|(_, token, port)| (token, vec![port]))
+        .map(|(_, token, endpoints)| (token, endpoints))
 }
 
 fn query_language_server_processes() -> Vec<ProcessDiscovery> {
@@ -278,7 +400,7 @@ fn query_language_server_processes() -> Vec<ProcessDiscovery> {
         .unwrap_or_default()
 }
 
-fn discover_language_server() -> Option<(String, Vec<u16>)> {
+fn discover_language_server() -> Option<(String, Vec<RpcEndpoint>)> {
     let processes = query_language_server_processes();
     if processes.is_empty() {
         return None;
@@ -293,11 +415,20 @@ fn discover_language_server() -> Option<(String, Vec<u16>)> {
         }
     }
 
-    // 2. フォールバック (Antigravity 1.x): コマンドラインの --csrf_token を使用
+    // 2. フォールバック (Antigravity 1.x): コマンドラインの --csrf_token を使用（https 固定）
     for proc in processes {
         if let (Some(token), Some(ports)) = (proc.token, proc.ports) {
             if !token.is_empty() && !ports.is_empty() {
-                return Some((token, ports));
+                let mut seen = HashSet::new();
+                let endpoints: Vec<RpcEndpoint> = ports
+                    .into_iter()
+                    .filter(|&p| p > 0)
+                    .map(RpcEndpoint::https)
+                    .filter(|ep| seen.insert(*ep))
+                    .collect();
+                if !endpoints.is_empty() {
+                    return Some((token, endpoints));
+                }
             }
         }
     }
@@ -305,9 +436,37 @@ fn discover_language_server() -> Option<(String, Vec<u16>)> {
     None
 }
 
+fn fetch_rpc_with<F>(
+    endpoints: &[RpcEndpoint],
+    method: &str,
+    mut sender: F,
+) -> Result<serde_json::Value, String>
+where
+    F: FnMut(RpcEndpoint) -> Result<serde_json::Value, RpcAttemptError>,
+{
+    let mut last_err = format!("Could not connect to {} on any endpoint", method);
+    for &ep in endpoints {
+        match sender(ep) {
+            Ok(json) => return Ok(json),
+            Err(err) => {
+                if !err.should_fallback() {
+                    return Err(err.message().to_string());
+                }
+                last_err = err.message().to_string();
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn is_csrf_error_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("csrf")
+}
+
 fn fetch_rpc(
     token: &str,
-    ports: &[u16],
+    endpoints: &[RpcEndpoint],
     method: &str,
 ) -> Result<serde_json::Value, String> {
     let client = reqwest::blocking::Client::builder()
@@ -316,12 +475,8 @@ fn fetch_rpc(
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
-    for port in ports {
-        let url = format!(
-            "https://127.0.0.1:{}/exa.language_server_pb.LanguageServerService/{}",
-            port, method
-        );
-
+    fetch_rpc_with(endpoints, method, |ep| {
+        let url = ep.url(method);
         let res = client
             .post(&url)
             .header("Content-Type", "application/json")
@@ -330,16 +485,50 @@ fn fetch_rpc(
             .body("{}")
             .send();
 
-        if let Ok(resp) = res {
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<serde_json::Value>() {
-                    return Ok(json);
+        match res {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return resp.json::<serde_json::Value>().map_err(|e| {
+                        RpcAttemptError::Other(format!("JSON parse error from {}: {}", url, e))
+                    });
+                }
+
+                let body = resp.text().unwrap_or_default();
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                    || is_csrf_error_body(&body)
+                {
+                    Err(RpcAttemptError::Auth(format!(
+                        "Authentication error (HTTP {}) on {}",
+                        status.as_u16(),
+                        ep.scheme_str()
+                    )))
+                } else {
+                    Err(RpcAttemptError::Other(format!(
+                        "HTTP {} from {} on port {}",
+                        status.as_u16(),
+                        method,
+                        ep.port
+                    )))
+                }
+            }
+            Err(e) => {
+                // 接続失敗・タイムアウト時のみ次候補へフォールバックし、TLS エラー等は即失敗とする
+                if e.is_connect() || e.is_timeout() {
+                    Err(RpcAttemptError::Transport(format!(
+                        "Connection/timeout error on {}: {}",
+                        url, e
+                    )))
+                } else {
+                    Err(RpcAttemptError::Other(format!(
+                        "RPC request error on {}: {}",
+                        url, e
+                    )))
                 }
             }
         }
-    }
-
-    Err(format!("Could not connect to {} on any port", method))
+    })
 }
 
 fn create_bucket_info(
@@ -596,8 +785,8 @@ fn fetch_quota_via_rpc(now_utc: DateTime<Utc>, updated_at: &str) -> Result<Quota
                     parsed_models.push(ModelInfo {
                         model_id,
                         label,
-                        remaining_fraction: fraction,
-                        percentage,
+                        remaining_fraction: Some(fraction),
+                        percentage: Some(percentage),
                         reset_time,
                         is_recommended,
                     });
@@ -683,10 +872,62 @@ fn resolve_agy_path() -> Option<PathBuf> {
     resolve_agy_path_with(local_app_data.as_deref(), path_env.as_deref())
 }
 
-/// ウィンドウ非表示かつタイムアウト付きで agy -p "/usage" --output-format json を実行する
-fn run_agy_usage_command(agy_path: &Path, timeout: Duration) -> Result<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgyCommandError {
+    message: String,
+    stderr: String,
+    is_timeout: bool,
+}
+
+impl AgyCommandError {
+    fn other(message: String) -> Self {
+        Self {
+            message,
+            stderr: String::new(),
+            is_timeout: false,
+        }
+    }
+
+    fn timeout(message: String) -> Self {
+        Self {
+            message,
+            stderr: String::new(),
+            is_timeout: true,
+        }
+    }
+
+    fn exit_failure(code: Option<i32>, stderr: String) -> Self {
+        let trimmed = stderr.trim().to_string();
+        Self {
+            message: format!("agy 異常終了 (code={:?}): {}", code, trimmed),
+            stderr: trimmed,
+            is_timeout: false,
+        }
+    }
+}
+
+/// usage --json が「未知のコマンド／未知のオプション」で失敗した場合のみ旧形式へフォールバックする
+fn is_unsupported_agy_usage_subcommand(err: &AgyCommandError) -> bool {
+    if err.is_timeout {
+        return false;
+    }
+    let lower = err.stderr.to_ascii_lowercase();
+    lower.contains("unknown command")
+        || lower.contains("unknown subcommand")
+        || lower.contains("unknown flag")
+        || lower.contains("flag provided but not defined")
+        || lower.contains("unrecognized flag")
+        || lower.contains("invalid option")
+}
+
+/// ウィンドウ非表示かつタイムアウト付きで任意の agy サブコマンドを実行する
+fn run_agy_command(
+    agy_path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, AgyCommandError> {
     let mut cmd = Command::new(agy_path);
-    cmd.args(["-p", "/usage", "--output-format", "json"])
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -694,7 +935,9 @@ fn run_agy_usage_command(agy_path: &Path, timeout: Duration) -> Result<String, S
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
-    let mut child = cmd.spawn().map_err(|e| format!("agy 起動失敗: {}", e))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AgyCommandError::other(format!("agy 起動失敗: {}", e)))?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -725,7 +968,7 @@ fn run_agy_usage_command(agy_path: &Path, timeout: Duration) -> Result<String, S
                     let _ = child.wait();
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
-                    return Err("agy 実行タイムアウト".to_string());
+                    return Err(AgyCommandError::timeout("agy 実行タイムアウト".to_string()));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -734,7 +977,7 @@ fn run_agy_usage_command(agy_path: &Path, timeout: Duration) -> Result<String, S
                 let _ = child.wait();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
-                return Err(format!("agy 待機エラー: {}", e));
+                return Err(AgyCommandError::other(format!("agy 待機エラー: {}", e)));
             }
         }
     };
@@ -743,15 +986,59 @@ fn run_agy_usage_command(agy_path: &Path, timeout: Duration) -> Result<String, S
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
     if !status.success() {
-        let stderr_str = String::from_utf8_lossy(&stderr_bytes);
-        return Err(format!(
-            "agy 異常終了 (code={:?}): {}",
-            status.code(),
-            stderr_str.trim()
-        ));
+        let stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
+        return Err(AgyCommandError::exit_failure(status.code(), stderr_str));
     }
 
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+const AGY_USAGE_ARGS_NEW: &[&str] = &["usage", "--json"];
+const AGY_USAGE_ARGS_LEGACY: &[&str] = &["-p", "/usage", "--output-format", "json"];
+
+fn run_agy_usage_with_fallback<F>(mut runner: F) -> Result<(String, &'static str), String>
+where
+    F: FnMut(&[&str]) -> Result<String, AgyCommandError>,
+{
+    match runner(AGY_USAGE_ARGS_NEW) {
+        Ok(out) => Ok((out, "usage --json")),
+        Err(err) if is_unsupported_agy_usage_subcommand(&err) => runner(AGY_USAGE_ARGS_LEGACY)
+            .map(|out| (out, "legacy -p /usage"))
+            .map_err(|legacy_err| legacy_err.message),
+        Err(err) => Err(err.message),
+    }
+}
+
+/// agy models の TSV 出力 (model_id<TAB>label) をパースする
+/// 最初のタブで分割し、空行・不正行はスキップ、重複 model_id は先勝ちで除去する
+fn parse_agy_models_tsv(raw: &str) -> Vec<ModelInfo> {
+    let mut models = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for line in raw.lines() {
+        let Some((raw_id, raw_label)) = line.split_once('\t') else {
+            continue;
+        };
+        let model_id = raw_id.trim();
+        let label = raw_label.trim();
+        if model_id.is_empty() || label.is_empty() {
+            continue;
+        }
+        if !seen_ids.insert(model_id.to_string()) {
+            continue;
+        }
+
+        models.push(ModelInfo {
+            model_id: model_id.to_string(),
+            label: label.to_string(),
+            remaining_fraction: None,
+            percentage: None,
+            reset_time: String::new(),
+            is_recommended: false,
+        });
+    }
+
+    models
 }
 
 /// agy /usage の JSON 出力から groups と buckets の構造をもとにクォータ保持グループを動的に組み立てる
@@ -840,8 +1127,27 @@ fn parse_agy_usage_json(
 
 fn fetch_quota_via_agy(now_utc: DateTime<Utc>, updated_at: &str) -> Result<QuotaStatus, String> {
     let agy_path = resolve_agy_path().ok_or_else(|| "agy が見つかりません".to_string())?;
-    let raw_json = run_agy_usage_command(&agy_path, AGY_COMMAND_TIMEOUT)?;
-    parse_agy_usage_json(&raw_json, now_utc, updated_at.to_string())
+    let (raw_json, via) =
+        run_agy_usage_with_fallback(|args| run_agy_command(&agy_path, args, AGY_COMMAND_TIMEOUT))?;
+    #[cfg(debug_assertions)]
+    eprintln!("[galm] agy usage fetched via: {}", via);
+    let _ = via;
+
+    let mut status = parse_agy_usage_json(&raw_json, now_utc, updated_at.to_string())?;
+
+    // usage が成功した場合のみ agy models を試行する（失敗してもクォータ表示は維持）
+    match run_agy_command(&agy_path, &["models"], AGY_MODELS_TIMEOUT) {
+        Ok(raw_models) => {
+            status.models = parse_agy_models_tsv(&raw_models);
+        }
+        Err(err) => {
+            #[cfg(debug_assertions)]
+            eprintln!("[galm] agy models failed (ignored): {}", err.message);
+            let _ = err;
+        }
+    }
+
+    Ok(status)
 }
 
 fn resolve_quota_with_fallback<FRpc, FAgy>(rpc_fetcher: FRpc, agy_fetcher: FAgy) -> QuotaStatus
@@ -1131,7 +1437,10 @@ mod tests {
 
         assert_eq!(
             find_hub_discovery_match(&running, &temp_dir),
-            Some(("live-token".to_string(), vec![52706]))
+            Some((
+                "live-token".to_string(),
+                vec![RpcEndpoint::https(52706), RpcEndpoint::http(52707)]
+            ))
         );
 
         // 稼働中プロセスに一致しない場合は None
@@ -1144,6 +1453,114 @@ mod tests {
         assert_eq!(find_hub_discovery_match(&empty_running, &temp_dir), None);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_find_hub_discovery_http_only_and_variants() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "galm_hub_variants_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut running = HashSet::new();
+        running.insert(9488);
+
+        // 1. httpsPort: 0, httpPort: 59179, subclientType: "hub" (Antigravity 2.42.0 形式)
+        fs::write(
+            temp_dir.join("hub_59179.json"),
+            r#"{"pid":9488,"httpsPort":0,"httpPort":59179,"lsVersion":"2.42.0","csrfToken":"v242-token","subclientType":"hub"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            find_hub_discovery_match(&running, &temp_dir),
+            Some(("v242-token".to_string(), vec![RpcEndpoint::http(59179)]))
+        );
+
+        // 2. 未知の subclientType は無視する
+        fs::remove_file(temp_dir.join("hub_59179.json")).unwrap();
+        fs::write(
+            temp_dir.join("hub_59180.json"),
+            r#"{"pid":9488,"httpsPort":0,"httpPort":59180,"lsVersion":"2.42.0","csrfToken":"unknown-client","subclientType":"worker"}"#,
+        )
+        .unwrap();
+        assert_eq!(find_hub_discovery_match(&running, &temp_dir), None);
+
+        // 3. 両方 0 は無視する
+        fs::remove_file(temp_dir.join("hub_59180.json")).unwrap();
+        fs::write(
+            temp_dir.join("hub_0.json"),
+            r#"{"pid":9488,"httpsPort":0,"httpPort":0,"lsVersion":"2.42.0","csrfToken":"zero-token"}"#,
+        )
+        .unwrap();
+        assert_eq!(find_hub_discovery_match(&running, &temp_dir), None);
+
+        // 4. httpPort フィールドなしの旧形式
+        fs::remove_file(temp_dir.join("hub_0.json")).unwrap();
+        fs::write(
+            temp_dir.join("hub_legacy.json"),
+            r#"{"pid":9488,"httpsPort":50000,"lsVersion":"2.20.0","csrfToken":"legacy-token"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            find_hub_discovery_match(&running, &temp_dir),
+            Some(("legacy-token".to_string(), vec![RpcEndpoint::https(50000)]))
+        );
+
+        // 5. httpsPort と httpPort が同じ値なら https のみ（重複除去）
+        assert_eq!(
+            build_hub_endpoints(55000, 55000),
+            vec![RpcEndpoint::https(55000)]
+        );
+        // 6. 両方非 0 で異なる値なら https 優先 -> http フォールバック
+        assert_eq!(
+            build_hub_endpoints(55000, 55001),
+            vec![RpcEndpoint::https(55000), RpcEndpoint::http(55001)]
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_fetch_rpc_fallback_conditions() {
+        let endpoints = [RpcEndpoint::https(52706), RpcEndpoint::http(52707)];
+
+        // 1. https 接続失敗 / タイムアウト時は http へフォールバックして成功
+        let mut called = Vec::new();
+        let res = fetch_rpc_with(&endpoints, "GetUserStatus", |ep| {
+            called.push(ep);
+            if ep.scheme == RpcScheme::Https {
+                Err(RpcAttemptError::Transport("timeout".to_string()))
+            } else {
+                Ok(serde_json::json!({"ok": true}))
+            }
+        });
+        assert_eq!(res.unwrap()["ok"], true);
+        assert_eq!(called, vec![RpcEndpoint::https(52706), RpcEndpoint::http(52707)]);
+
+        // 2. 401 / 403 / CSRF 認証エラー時は http へフォールバックしない
+        let mut called_auth = Vec::new();
+        let res_auth = fetch_rpc_with(&endpoints, "GetUserStatus", |ep| {
+            called_auth.push(ep);
+            Err(RpcAttemptError::Auth("HTTP 401".to_string()))
+        });
+        assert!(res_auth.is_err());
+        assert_eq!(called_auth, vec![RpcEndpoint::https(52706)]);
+
+        // 3. CSRF 本文判定
+        assert!(is_csrf_error_body("invalid CSRF token"));
+        assert!(!is_csrf_error_body("internal server error"));
+
+        // 4. URL は常に 127.0.0.1 固定
+        assert_eq!(
+            RpcEndpoint::https(52706).url("GetUserStatus"),
+            "https://127.0.0.1:52706/exa.language_server_pb.LanguageServerService/GetUserStatus"
+        );
+        assert_eq!(
+            RpcEndpoint::http(59179).url("RetrieveUserQuotaSummary"),
+            "http://127.0.0.1:59179/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+        );
     }
 
     const SAMPLE_AGY_JSON_LEGACY_3_GROUPS: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"...","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group...","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"...","window":"weekly","remaining_fraction":0.16746044158935547,"reset_time":"2026-11-25T11:23:39Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"...","window":"5h","remaining_fraction":0.3740962743759155,"reset_time":"2026-11-21T02:29:02Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"2026-11-28T01:04:58Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"2026-11-21T06:04:58Z"}]},{"name":"Gemini 4 Argon","description":"For paid Pro plans, Argon quota is separate.","buckets":[{"id":"gemini-argon-wtu-weekly","name":"Gemini 4 Argon Weekly Limit","description":"...","window":"weekly","remaining_fraction":0.0711742639541626,"reset_time":"2026-11-25T11:15:13Z"}]}]}}}"#;
@@ -1457,6 +1874,86 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_agy_models_tsv() {
+        let raw = "\nFetching available models...\n\
+                   gemini-4-neon-high\tGemini Neon (High)\n\
+                   gemini-4-neon-high\tDuplicate Should Be Ignored\n\
+                   custom-model\tCustom\tModel Label\n\
+                   \tMissing ID\n\
+                   missing-label\t   \n\
+                   claude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+
+        let models = parse_agy_models_tsv(raw);
+        assert_eq!(models.len(), 3);
+
+        assert_eq!(models[0].model_id, "gemini-4-neon-high");
+        assert_eq!(models[0].label, "Gemini Neon (High)");
+        assert_eq!(models[0].remaining_fraction, None);
+        assert_eq!(models[0].percentage, None);
+        assert!(!models[0].is_recommended);
+        assert_eq!(models[0].reset_time, "");
+
+        // 最初のタブで分割され、残りは label として保持される
+        assert_eq!(models[1].model_id, "custom-model");
+        assert_eq!(models[1].label, "Custom\tModel Label");
+
+        assert_eq!(models[2].model_id, "claude-opus-5-5-high");
+        assert_eq!(models[2].label, "Claude Opus 5.5 (High)");
+    }
+
+    #[test]
+    fn test_agy_usage_legacy_fallback_conditions() {
+        // 1. 新形式 usage --json 成功時は旧コマンドを呼ばない
+        let mut calls1 = Vec::new();
+        let (out1, via1) = run_agy_usage_with_fallback(|args| {
+            calls1.push(args.join(" "));
+            Ok("{\"status\":\"SUCCESS\"}".to_string())
+        })
+        .unwrap();
+        assert_eq!(out1, "{\"status\":\"SUCCESS\"}");
+        assert_eq!(via1, "usage --json");
+        assert_eq!(calls1, vec!["usage --json"]);
+
+        // 2. 未知のコマンド / オプション時のみ旧 -p /usage へ 1 回フォールバック
+        let mut calls2 = Vec::new();
+        let (_, via2) = run_agy_usage_with_fallback(|args| {
+            calls2.push(args.join(" "));
+            if args == AGY_USAGE_ARGS_NEW {
+                Err(AgyCommandError::exit_failure(
+                    Some(2),
+                    "unknown subcommand: usage".to_string(),
+                ))
+            } else {
+                Ok("{\"status\":\"SUCCESS\"}".to_string())
+            }
+        })
+        .unwrap();
+        assert_eq!(via2, "legacy -p /usage");
+        assert_eq!(calls2, vec!["usage --json", "-p /usage --output-format json"]);
+
+        // 3. タイムアウト時は旧コマンドへ再試行しない
+        let mut calls3 = Vec::new();
+        let res3 = run_agy_usage_with_fallback(|args| {
+            calls3.push(args.join(" "));
+            Err(AgyCommandError::timeout("agy 実行タイムアウト".to_string()))
+        });
+        assert!(res3.is_err());
+        assert_eq!(calls3, vec!["usage --json"]);
+
+        // 4. 認証エラー等（未知コマンド以外）も再試行しない
+        let mut calls4 = Vec::new();
+        let res4 = run_agy_usage_with_fallback(|args| {
+            calls4.push(args.join(" "));
+            Err(AgyCommandError::exit_failure(
+                Some(1),
+                "authentication required".to_string(),
+            ))
+        });
+        assert!(res4.is_err());
+        assert_eq!(calls4, vec!["usage --json"]);
+    }
+
+    #[test]
     #[ignore]
     fn test_fetch_quota_via_agy_live() {
         let now_utc = Utc::now();
@@ -1465,6 +1962,7 @@ mod tests {
         assert!(status.connected);
         assert_eq!(status.source, "agy");
         assert!(!status.groups.is_empty());
+        println!("[agy] models={}", status.models.len());
         for g in &status.groups {
             assert!(g.five_hour_bucket.is_some() || g.weekly_bucket.is_some());
             println!(
@@ -1475,6 +1973,9 @@ mod tests {
                 g.five_hour_bucket.as_ref().map(|b| (b.bucket_id.as_str(), b.percentage)),
                 g.weekly_bucket.as_ref().map(|b| (b.bucket_id.as_str(), b.percentage))
             );
+        }
+        for m in &status.models {
+            println!("[agy-model] label={} id={} pct={:?}", m.label, m.model_id, m.percentage);
         }
     }
 
@@ -1506,7 +2007,7 @@ mod tests {
             );
         }
         for m in &status.models {
-            println!("[rpc-model] label={} id={} pct={}", m.label, m.model_id, m.percentage);
+            println!("[rpc-model] label={} id={} pct={:?}", m.label, m.model_id, m.percentage);
         }
     }
 }
